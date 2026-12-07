@@ -3,7 +3,7 @@
  *
  * Tokens are workspace-scoped — the caller picks a workspace they're a
  * member of, and the token grants the SAME role for any agent holding
- * it. Rotation = revoke + create.
+ * it. Rotation = revoke + create, done atomically by `rotate`.
  *
  * The plaintext token is returned by `create` exactly once. List and
  * subsequent reads only ever surface the 8-char suffix.
@@ -87,6 +87,75 @@ export const apiTokenRouter = router({
           expiresAt: schema.apiToken.expiresAt,
         });
       if (!row) throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR' });
+
+      // Plaintext is returned ONCE here; never persisted in plain.
+      return { ...row, token: plaintext };
+    }),
+
+  /**
+   * Replace a live token with a fresh one carrying the same label and scopes.
+   * The old token stops working in the same transaction, so there is never a
+   * moment with two valid secrets — and never one with none on record.
+   */
+  rotate: protectedProcedure
+    .input(
+      z.object({
+        tokenId: z.string().min(1),
+        /** TTL in days for the new token; null = no expiry. Default 30 days. */
+        ttlDays: z.number().int().min(1).max(365).nullable().default(30),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const [existing] = await ctx.db
+        .select({
+          workspaceId: schema.apiToken.workspaceId,
+          label: schema.apiToken.label,
+          scopes: schema.apiToken.scopes,
+        })
+        .from(schema.apiToken)
+        .where(and(eq(schema.apiToken.id, input.tokenId), isNull(schema.apiToken.revokedAt)))
+        .limit(1);
+      if (!existing) throw new TRPCError({ code: 'NOT_FOUND' });
+
+      await assertCanAdmin(ctx.db, existing.workspaceId, ctx.session.user.id);
+
+      const plaintext = generateToken();
+      const tokenHash = await hashToken(plaintext);
+      const expiresAt =
+        input.ttlDays === null ? null : new Date(Date.now() + input.ttlDays * 24 * 60 * 60 * 1000);
+
+      const row = await ctx.db.transaction(async (tx) => {
+        const revoked = await tx
+          .update(schema.apiToken)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(schema.apiToken.id, input.tokenId), isNull(schema.apiToken.revokedAt)))
+          .returning({ id: schema.apiToken.id });
+        // Lost a race with a concurrent revoke/rotate: issue nothing.
+        if (revoked.length === 0) throw new TRPCError({ code: 'NOT_FOUND' });
+
+        const [created] = await tx
+          .insert(schema.apiToken)
+          .values({
+            id: ulid(),
+            workspaceId: existing.workspaceId,
+            userId: ctx.session.user.id,
+            tokenHash,
+            suffix: tokenSuffix(plaintext),
+            label: existing.label,
+            scopes: existing.scopes,
+            expiresAt,
+          })
+          .returning({
+            id: schema.apiToken.id,
+            label: schema.apiToken.label,
+            suffix: schema.apiToken.suffix,
+            scopes: schema.apiToken.scopes,
+            createdAt: schema.apiToken.createdAt,
+            expiresAt: schema.apiToken.expiresAt,
+          });
+        if (!created) throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR' });
+        return created;
+      });
 
       // Plaintext is returned ONCE here; never persisted in plain.
       return { ...row, token: plaintext };
