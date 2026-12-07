@@ -29,6 +29,8 @@ Let the user (or their `cc`) talk to SYNAPSE from any terminal, without leaving 
 
 HTTP transport. Streaming responses use NDJSON. The server runs as a dedicated Cloudflare Worker (`apps/mcp/`).
 
+> **As implemented:** `apps/mcp` is a Node process with two entries — stdio (local, or over SSH on the VPS) and stateless Streamable HTTP ([ADR-0015](../adr/0015-mcp-streamable-http.md)). The tool list, scopes, confirmation flow and limits that are actually in effect are documented in [apps/mcp/README.md](../../apps/mcp/README.md) and [security.md](../security.md) §4; the tables below are the original v1 design.
+
 ### Tools exposed (v1)
 
 | Tool name | Description | Auth |

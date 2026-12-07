@@ -64,11 +64,13 @@ The system prompt to `cc` always includes:
 
 ## 4. MCP Server hardening
 
-- **Authentication:** Bearer tokens, workspace-scoped, rotatable from the UI
-- **TTL:** Default 90 days; revocable instantly
-- **Audit:** Every tool call logged: actor user, tool name, args summary (no raw secrets), response status, latency. Logs retained 90 days.
-- **Write tools require confirmation:** `synapse_update_pbi_status`, `synapse_append_doc`, etc. respond with a "preview" first; the cc client must confirm before the change is committed.
-- **Rate limits:** 60 req/min per token; 10 write req/min per token.
+- **Authentication:** Bearer tokens, workspace-scoped, rotatable from the UI (`apiToken.rotate` — the old token dies in the same transaction) or with `infra/vps-docker/issue-mcp-token.sh`
+- **TTL:** UI offers 30 / 90 / 365 days; the VPS issue script defaults to 90 days. Revocable instantly; a running server re-checks its token (stdio: at most once a minute; HTTP: every request). The HTTP endpoint refuses tokens that never expire
+- **Scopes:** `read`, one `write_*` scope per area (PBI, comment, page, favorite, db, chat, inbox, member, ai, cc), and `admin`. A connection only lists the tools its scopes can call
+- **Audit:** Every tool call logged: actor user, token, tool name, args summary (capped at 4 KB), ok / error. Confirmation previews are logged too. *Not yet recorded:* transport and latency (needs a migration)
+- **Write tools require confirmation:** destructive tools respond with a preview and a single-use, 60-second `confirmToken` first; the change commits only when the identical call is repeated with it. Enforced server-side on the HTTP transport ([ADR-0015](adr/0015-mcp-streamable-http.md)); on stdio the client confirms from the `destructiveHint` annotation, with the server-side flow available via `SYNAPSE_MCP_CONFIRM=1`
+- **Rate limits (HTTP):** 60 req/min per token; 10 write req/min per token; 20 failed authentications/min per client address
+- **Remote callers cannot read server files:** the image tools' `path` variant only works on a stdio server the user launched
 - **Schema validation:** All tool inputs Zod-validated; bad inputs return structured errors.
 
 ## 5. Tenant isolation
