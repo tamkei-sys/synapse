@@ -1,0 +1,44 @@
+# HTTPS front door for a host where SYNAPSE owns 80/443 (ADR-0014 addendum).
+# Layer it over compose.yml:
+#
+#   docker compose --env-file /opt/synapse/env/compose.env \
+#     -f /opt/synapse/app/infra/vps-docker/compose.yml \
+#     -f /opt/synapse/app/infra/vps-docker/compose.https.yml up -d
+#
+# Caddy obtains and renews the Let's Encrypt certificate for SYNAPSE_DOMAIN by
+# itself, then proxies everything to the `web` service. Set SYNAPSE_PORT to a
+# loopback binding (e.g. 127.0.0.1:8080) in compose.env so `web` is not also
+# published to the internet.
+#
+# Do NOT use this overlay on a shared host whose 80/443 belong to someone else.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      SYNAPSE_DOMAIN: ${SYNAPSE_DOMAIN:?set in compose.env}
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      # Relative to the directory of the first -f file (infra/vps-docker).
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and the ACME account live here; losing the volume only
+      # costs a re-issue.
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_started
+    mem_limit: 128m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,7 @@
+# HTTPS front door (compose.https.yml). SYNAPSE_DOMAIN comes from compose.env.
+# Caddy redirects http -> https and manages the certificate on its own; the
+# websocket upgrade for /sync is proxied without extra configuration.
+{$SYNAPSE_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy web:80
+}

@@ -1,0 +1,161 @@
+# SYNAPSE as an isolated Docker tenant on a shared VPS (ADR-0014).
+#
+#   docker compose --env-file /opt/synapse/env/compose.env \
+#     -f /opt/synapse/app/infra/vps-docker/compose.yml up -d
+#
+# Isolation contract with the host's other tenants:
+#   - own compose project (`synapse`), own bridge network, own named volumes
+#   - exactly ONE published port (SYNAPSE_PORT -> web:80); nothing on 80/443
+#   - every service has a memory and CPU ceiling and capped json logs
+#   - nothing here references another project's network, volume or container
+#
+# Images are built off-host by build-images.sh and loaded with `docker load`,
+# so no build ever runs on the shared machine.
+
+name: synapse
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '3'
+
+x-app: &app
+  image: synapse-app:${SYNAPSE_IMAGE_TAG:-latest}
+  restart: unless-stopped
+  logging: *logging
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: synapse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in compose.env}
+      POSTGRES_DB: synapse_prod
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U synapse -d synapse_prod']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 1g
+    cpus: 1.0
+    logging: *logging
+
+  typesense:
+    image: typesense/typesense:27.1
+    restart: unless-stopped
+    command: ['--data-dir=/data', '--api-key=${TYPESENSE_API_KEY:?set in compose.env}']
+    volumes:
+      - tsdata:/data
+    healthcheck:
+      # The 27.1 image ships no wget/curl/nc; bash + /dev/tcp is the only
+      # in-image way to hit the HTTP /health endpoint.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/localhost/8108 &&
+          printf 'GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"ok":true' <&3
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 512m
+    cpus: 0.5
+    logging: *logging
+
+  # One-shot: applies Drizzle migrations, then exits. api/sync wait for it.
+  migrate:
+    <<: *app
+    restart: 'no'
+    working_dir: /app
+    command: ['pnpm', '--filter', '@synapse/schema', 'db:migrate']
+    environment:
+      DATABASE_URL: postgres://synapse:${POSTGRES_PASSWORD}@postgres:5432/synapse_prod
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 768m
+    cpus: 1.0
+
+  api:
+    <<: *app
+    working_dir: /app/apps/api
+    command: ['node', 'server.mjs']
+    environment:
+      DATABASE_URL: postgres://synapse:${POSTGRES_PASSWORD}@postgres:5432/synapse_prod
+      BETTER_AUTH_URL: ${PUBLIC_ORIGIN:?set in compose.env}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set in compose.env}
+      WEB_ORIGIN: ${PUBLIC_ORIGIN}
+      TYPESENSE_URL: http://typesense:8108
+      TYPESENSE_API_KEY: ${TYPESENSE_API_KEY}
+      API_PORT: '8790'
+      # Reachable only on the project network; nginx (web) is the sole caller.
+      API_HOST: 0.0.0.0
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      typesense:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8790/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    mem_limit: 768m
+    cpus: 1.0
+
+  sync:
+    <<: *app
+    working_dir: /app/apps/sync
+    command: ['node', 'dist/index.js']
+    environment:
+      DATABASE_URL: postgres://synapse:${POSTGRES_PASSWORD}@postgres:5432/synapse_prod
+      SYNC_PORT: '8791'
+      SYNC_HOST: 0.0.0.0
+      # Internal doc-write API (ADR-0011) stays on this container's loopback.
+      # The MCP server is exec'd INSIDE this container (mcp-stdio.sh), so it
+      # shares the network namespace and never needs the port exposed.
+      SYNC_INTERNAL_PORT: '1235'
+      SYNC_INTERNAL_HOST: 127.0.0.1
+      SYNC_INTERNAL_SECRET: ${SYNC_INTERNAL_SECRET:?set in compose.env}
+      # Consumed by the exec'd MCP process (apps/mcp/src/env.ts), not by sync.
+      SYNC_INTERNAL_URL: http://127.0.0.1:1235
+      TYPESENSE_URL: http://typesense:8108
+      TYPESENSE_API_KEY: ${TYPESENSE_API_KEY}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Yjs websockets are long-lived; default 1024 fds is too tight a ceiling.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    mem_limit: 768m
+    cpus: 1.0
+
+  web:
+    image: synapse-web:${SYNAPSE_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - '${SYNAPSE_PORT:?set in compose.env}:80'
+    depends_on:
+      api:
+        condition: service_healthy
+      sync:
+        condition: service_started
+    mem_limit: 128m
+    cpus: 0.5
+    logging: *logging
+
+volumes:
+  pgdata:
+  tsdata:
