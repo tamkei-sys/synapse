@@ -147,6 +147,80 @@ Let's Encrypt 証明書の取得・更新と `web` への中継を行う。
 MCP プロセスは sync コンテナの中で動くので、本文編集ツールが使う内部 doc-write API は
 コンテナのループバックに閉じたまま届く。
 
+発行スクリプトの既定は「ラベル `vps-claude-code`・90 日・scope `read,write`」。期限が来ると
+MCP は起動時に「has expired」と表示して止まるので、同じコマンドで再発行する（設定は変えなくてよい）。
+期限と scope は `synapse_whoami` で確認できる。
+
+```bash
+bash /opt/synapse/app/infra/vps-docker/issue-mcp-token.sh <workspace-slug> --ttl-days 30
+```
+
+ツールを絞りたいときは、MCP 設定の `args` でリモート側のコマンドの前に変数を置く
+（`"env"` に書いても `ssh` の向こうには届かない）:
+
+```json
+"args": ["-o", "BatchMode=yes", "<ssh-host>", "SYNAPSE_MCP_PROFILE=pm,docs", "bash",
+         "/opt/synapse/app/infra/vps-docker/mcp-stdio.sh"]
+```
+
+## SSH を持たないクライアントから MCP 操作する（Streamable HTTP）
+
+[ADR-0015](../../docs/adr/0015-mcp-streamable-http.md)。Muse のようにクラウドから繋いでくる
+クライアント向け。**既定では起動しない**。有効にするとインターネットに `https://<domain>/mcp` が
+開くので、手順 1〜3 を上から順に行う。
+
+1. クライアント専用のトークンを発行する（ラベルを分け、必要最小限の scope と期限にする）。
+   平文は `env/mcp-<label>.env`(600) にだけ書かれる:
+
+   ```bash
+   bash /opt/synapse/app/infra/vps-docker/issue-mcp-token.sh <workspace-slug> --label muse --scopes read --ttl-days 30
+   ```
+
+2. `mcp` サービスを起動する（`--profile mcp-http` を付けたときだけ対象になる）。
+   `web` イメージが `/mcp` の転送設定を含む版であること:
+
+   ```bash
+   docker compose --env-file /opt/synapse/env/compose.env \
+     -f /opt/synapse/app/infra/vps-docker/compose.yml \
+     -f /opt/synapse/app/infra/vps-docker/compose.https.yml \
+     --profile mcp-http up -d
+   ```
+
+3. 疎通確認（トークンを使わずに、入口が閉じていることを確かめる。`401` が返れば正常）:
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST https://<domain>/mcp -H 'Content-Type: application/json' -d '{}'
+   ```
+
+クライアント側は「Streamable HTTP、`Authorization: Bearer <トークン>`、URL は
+`https://<domain>/mcp`」で登録する。ツールを絞るなら `https://<domain>/mcp?profile=pm,docs`
+（`pm` / `docs` / `db` / `chat` / `inbox` / `ai` / `admin`、省略時は全部）。
+Claude Code なら:
+
+```bash
+claude mcp add --transport http synapse https://<domain>/mcp --header "Authorization: Bearer <トークン>"
+```
+
+HTTP 経由では stdio と次の点が違う（いずれも安全側）:
+
+- 期限なしのトークンは拒否する（`403`）。
+- 破壊的なツール（ゴミ箱、本文の全置換、ステータス変更、削除など）は 2 段階になる。1 回目は
+  プレビューと `confirmToken` を返すだけで、同じ引数に `confirm` を付けた 2 回目で実行される
+  （1 回限り・60 秒）。
+- 画像ツールの `path` は使えない（`dataUrl` か `bytes` + `mime` で渡す）。
+- トークンごとに 60 リクエスト/分・書き込み 10 回/分。超えると `429` と `Retry-After`。
+- ブラウザからの呼び出し（`Origin` ヘッダー付き）は拒否する。
+
+止めるとき:
+
+```bash
+docker compose -p synapse --profile mcp-http stop mcp
+```
+
+トークンを無効にするときは、同じラベルで再発行する（古いものは失効する）か、
+設定画面の API トークンから失効させる。`compose.env` で調整できる値は
+`MCP_TRUSTED_PROXY_HOPS`（手前のリバースプロキシの段数。Caddy → nginx の構成で 2）。
+
 ## 運用メモ
 
 - 状態: `docker compose -p synapse ps`

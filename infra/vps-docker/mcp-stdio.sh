@@ -28,4 +28,9 @@ set -a
 source "$BASE/env/mcp.env"
 set +a
 
-exec docker exec -i -e SYNAPSE_API_TOKEN "$CONTAINER" node /app/apps/mcp/dist/index.js
+# Optional, forwarded by name only when set on this side (e.g. the client runs
+# `ssh <host> SYNAPSE_MCP_PROFILE=pm,docs bash .../mcp-stdio.sh`):
+#   SYNAPSE_MCP_PROFILE  tool groups to expose (default: full)
+#   SYNAPSE_MCP_CONFIRM  1 = destructive tools need preview -> confirm
+exec docker exec -i -e SYNAPSE_API_TOKEN -e SYNAPSE_MCP_PROFILE -e SYNAPSE_MCP_CONFIRM \
+  "$CONTAINER" node /app/apps/mcp/dist/index.js

@@ -142,6 +142,48 @@ services:
     mem_limit: 768m
     cpus: 1.0
 
+  # MCP over Streamable HTTP (ADR-0015). Opt-in — starts only with
+  #   docker compose --profile mcp-http ... up -d
+  # so adding this file to a host never opens the endpoint by itself.
+  #
+  # It shares the sync container's network namespace: the internal doc-write
+  # API (ADR-0011) therefore stays on loopback, and nginx reaches this server
+  # as sync:8792. Nothing is published to the host. Recreate this service
+  # whenever sync is recreated (compose does so on `up -d`).
+  mcp:
+    <<: *app
+    profiles: ['mcp-http']
+    working_dir: /app/apps/mcp
+    command: ['node', 'dist/http.js']
+    network_mode: 'service:sync'
+    environment:
+      DATABASE_URL: postgres://synapse:${POSTGRES_PASSWORD}@postgres:5432/synapse_prod
+      MCP_HTTP_PORT: '8792'
+      # Reachable only on the project network; nginx (web) is the sole caller.
+      MCP_HTTP_HOST: 0.0.0.0
+      # Proxies in front of this process: Caddy -> nginx = 2 (compose.https.yml).
+      # Set to match the host's layout so per-address throttling keys on the
+      # real client.
+      MCP_TRUSTED_PROXY_HOPS: ${MCP_TRUSTED_PROXY_HOPS:-2}
+      SYNC_INTERNAL_URL: http://127.0.0.1:1235
+      SYNC_INTERNAL_SECRET: ${SYNC_INTERNAL_SECRET}
+      TYPESENSE_URL: http://typesense:8108
+      TYPESENSE_API_KEY: ${TYPESENSE_API_KEY}
+    depends_on:
+      sync:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8792/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    mem_limit: 384m
+    cpus: 0.5
+
   web:
     image: synapse-web:${SYNAPSE_IMAGE_TAG:-latest}
     restart: unless-stopped
