@@ -257,9 +257,9 @@ function TokensPanel({
               <li
                 key={t.id}
                 data-testid={`token-row-${t.id}`}
-                className="flex items-center justify-between px-4 py-3"
+                className="flex items-center justify-between gap-3 px-4 py-3"
               >
-                <div>
+                <div className="min-w-0">
                   <p className="text-sm font-medium">{t.label}</p>
                   <p className="font-mono text-xs text-zinc-500">…{t.suffix}</p>
                   {t.scopes && t.scopes.length > 0 ? (
@@ -284,7 +284,7 @@ function TokensPanel({
                       : ''}
                   </p>
                 </div>
-                <div>
+                <div className="shrink-0">
                   {isRevoked ? (
                     <span className="text-xs uppercase text-zinc-400">無効化済み</span>
                   ) : isExpired ? (
@@ -301,7 +301,7 @@ function TokensPanel({
                         }}
                         disabled={rotateMut.isPending || revokeMut.isPending}
                         data-testid={`rotate-token-${t.id}`}
-                        className="rounded-md border border-zinc-300 px-3 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        className="whitespace-nowrap rounded-md border border-zinc-300 px-3 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                       >
                         再発行
                       </button>
@@ -310,7 +310,7 @@ function TokensPanel({
                         onClick={() => revokeMut.mutate(t.id)}
                         disabled={revokeMut.isPending || rotateMut.isPending}
                         data-testid={`revoke-token-${t.id}`}
-                        className="rounded-md border border-zinc-300 px-3 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        className="whitespace-nowrap rounded-md border border-zinc-300 px-3 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                       >
                         無効化
                       </button>
