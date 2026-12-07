@@ -1,19 +1,64 @@
 # @synapse/mcp
 
-SYNAPSE Model Context Protocol server — exposes PBI read/write tools to Claude Code (and any other MCP-compatible agent) over stdio.
+SYNAPSE Model Context Protocol server — exposes the workspace (PM, docs, databases, chat, inbox, members, AI, cc) to Claude Code and any other MCP-compatible agent.
 
-> Sprint 6 deliverable. The four tools below cover the S6 DoD ("cc can read/write PBIs from terminal"). More land in S7+ (spreadsheets) and S9 (headless cc launches).
+Two entrypoints share one core (`src/server.ts`):
+
+| Entry | Transport | For | Token |
+| --- | --- | --- | --- |
+| `dist/index.js` | stdio | A client that can spawn a process — locally, or over SSH on the VPS ([ADR-0014](../../docs/adr/0014-vps-docker-tenant-deployment.md)) | `SYNAPSE_API_TOKEN` env var |
+| `dist/http.js` | Streamable HTTP, stateless | A client that can only reach a URL ([ADR-0015](../../docs/adr/0015-mcp-streamable-http.md)) | `Authorization: Bearer …` per request |
 
 ## Tools
 
-| Name | Effect | Notes |
-| --- | --- | --- |
-| `synapse_list_pbis` | read | Optional `status` filter (`backlog` / `ready` / `in_progress` / `review` / `done`) |
-| `synapse_get_pbi` | read | Required: `pbiId` |
-| `synapse_create_pbi` | **write** | Required: `title`. Optional: `status`, `storyPoints` |
-| `synapse_update_pbi_status` | **write** (destructive) | Required: `pbiId`, `status`. cc should confirm with the user |
+The catalogue lives in `TOOL_DEFINITIONS` in [src/server.ts](src/server.ts); handlers are in [src/tools.ts](src/tools.ts). A connection only **lists** the tools its token's scopes can call, and only within its profile.
 
-Every tool call is recorded in the workspace's `audit_log` table — the row carries the actor user, the token id, the tool name, a JSON-safe argument preview, and the outcome.
+| Group | What it covers |
+| --- | --- |
+| *(always on)* | `synapse_whoami`, `synapse_get_overview`, `synapse_search`, `synapse_resolve_key` |
+| `pm` | Projects, sprints, PBIs, SBIs, dependencies, GitHub issue links, comments, bulk create / bulk status update, reading and writing PBI bodies |
+| `docs` | Pages, document bodies (`synapse_get_doc` / `append_doc` / `set_doc`), images, favorites, bookmarks, comments |
+| `db` | User-defined databases: columns, rows, cells |
+| `chat` | Channels and messages |
+| `inbox` | Notifications and reminders |
+| `ai` | AI ask / transform / summarize / synthesize |
+| `admin` | Members and invitations, audit log, headless cc sessions |
+
+Things worth knowing as a caller:
+
+- **Start with `synapse_whoami`.** It names the workspace, the token (label, scopes, expiry), the transport and the profile — the cheap way to confirm you are pointed at the right workspace before writing.
+- **Human keys work as arguments.** Anywhere a tool takes `pbiId` / `sbiId` / `projectId` / `sprintId` / `blockId` / `dependsOnId` (also inside `patch` and bulk `items[]`), pass either the block id or the key — `PBI-42`, `SBI-161`, `PRJ-9`, `SP-3`. A key of the wrong type (`pbiId: "SBI-3"`) is rejected with `INVALID`. Pages have no key.
+- **Bulk writes are all-or-nothing** (one transaction, max 50 items) and take `dryRun: true` to validate and report without writing. Run a bulk status update as a dry run first.
+- **Profiles** cut the catalogue down: `SYNAPSE_MCP_PROFILE=pm,docs` for stdio, `?profile=pm,docs` on the HTTP URL. Default is `full`. A profile is a convenience filter; permissions are the token's scopes.
+- **Destructive tools** carry `destructiveHint`. Where the confirmation flow is on (always over HTTP; `SYNAPSE_MCP_CONFIRM=1` on stdio), the first call returns a preview and a `confirmToken`, and only a repeat of the same call with `confirm: "<token>"` commits (single use, 60 s, bound to the exact arguments).
+
+Every tool call is recorded in the workspace's `audit_log` table — the row carries the actor user, the token id, the tool name, a JSON-safe argument preview, and the outcome. Confirmation previews are recorded too.
+
+### Adding a tool
+
+1. Schema + handler in `src/tools.ts`.
+2. In `src/server.ts`: a `TOOL_DEFINITIONS` entry, a `dispatch` case, a `GROUP_MEMBERS` entry (a test fails if a tool has no group), and — for a write — its `WRITE_*_TOOLS` scope set (plus `DESTRUCTIVE_TOOLS` if it destroys or overwrites).
+3. Reference arguments named as in `REF_ARG_TYPES` accept human keys automatically.
+
+## HTTP entry
+
+```bash
+DATABASE_URL=… MCP_HTTP_PORT=8792 node dist/http.js
+```
+
+`POST /mcp[?profile=…]` with `Authorization: Bearer <token>`; `GET /healthz` for liveness. Compared with stdio it is deliberately stricter: tokens **without an expiry are refused**, destructive tools **always** go through preview → confirm, the image tools' local `path` variant is **disabled**, browser `Origin`s are refused unless allow-listed, and each token is limited to 60 requests/min and 10 writes/min (`429` + `Retry-After`).
+
+| Env var | Default | Meaning |
+| --- | --- | --- |
+| `MCP_HTTP_PORT` / `MCP_HTTP_HOST` | `8792` / `127.0.0.1` | Listen address. Keep it behind the reverse proxy |
+| `MCP_HTTP_REQUIRE_EXPIRY` | `1` | Refuse tokens that never expire |
+| `MCP_HTTP_CONFIRM` | `1` | Preview → confirm for destructive tools |
+| `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated browser origins allowed to call |
+| `MCP_HTTP_REQUESTS_PER_MINUTE` / `MCP_HTTP_WRITES_PER_MINUTE` | `60` / `10` | Per-token limits |
+| `MCP_HTTP_MAX_BODY_BYTES` | 12 MiB | Request body cap |
+| `MCP_TRUSTED_PROXY_HOPS` | `2` | Reverse proxies in front (for per-address auth throttling) |
+
+Production wiring (compose service, nginx route, issuing a client token) is in [infra/vps-docker/README.md](../../infra/vps-docker/README.md).
 
 ## Wiring it up in Claude Code
 
@@ -116,7 +161,8 @@ Troubleshooting, in dependency order:
 The server fails closed:
 
 - Refuses to start if `SYNAPSE_API_TOKEN` is missing.
-- Refuses to start if the token is unknown / revoked / expired (resolved against the `api_token` table on boot).
+- Refuses to start if the token is unknown / revoked / expired (resolved against the `api_token` table on boot), and says which.
+- Re-checks the token while running (at most once a minute on stdio, every request over HTTP), so a revoke or an expiry takes effect without restarting the client.
 - Every tool dispatch checks that the target row belongs to the token's workspace before reading or mutating.
 - Plaintext tokens are never logged. Only the SHA-256 hash and the trailing 8 chars (`suffix`) are persisted.
 - Stdout is reserved for the MCP JSON-RPC channel; diagnostics go to stderr.

@@ -39,6 +39,7 @@ import {
 } from '@synapse/blocks';
 
 import { type Database, schema } from './db.js';
+import { docToMarkdown } from './doc-markdown.js';
 
 export type ToolContext = {
   db: Database;
@@ -56,12 +57,39 @@ export type ToolContext = {
    * tools require it.
    */
   docWrite?: { url: string; secret: string };
+  /**
+   * Whether the image tools may read a `path` from THIS process's filesystem.
+   * Only a stdio server launched by the user qualifies. Over HTTP the caller is
+   * remote, so `path` would turn into an arbitrary server-side file read —
+   * the HTTP entry never sets this (ADR-0015).
+   */
+  allowLocalPath?: boolean;
+  /** Who is calling and how — surfaced by `synapse_whoami`. */
+  session?: ToolSession;
+};
+
+export type ToolSession = {
+  tokenId: string;
+  tokenLabel: string;
+  tokenSuffix: string;
+  scopes: string[];
+  /** null = the token never expires. */
+  expiresAt: Date | null;
+  transport: 'stdio' | 'http';
+  /** Tool groups this connection exposes; `['full']` = everything. */
+  profile: string[];
+  /** Whether destructive tools go through the preview → confirm flow. */
+  confirmDestructive: boolean;
 };
 
 // ---- schemas ----------------------------------------------------------------
 
 export const listPbisSchema = z.object({
   status: pbiStatusSchema.optional(),
+  /** Only PBIs linked to this project / sprint (block id, or PRJ-n / SP-n key). */
+  projectId: z.string().min(1).optional(),
+  sprintId: z.string().min(1).optional(),
+  limit: z.number().int().min(1).max(500).optional(),
 });
 
 export const getPbiSchema = z.object({
@@ -125,6 +153,48 @@ export const createSbiSchema = z.object({
   estimateHours: z.number().min(0).max(200).optional(),
   assigneeId: z.string().optional(),
 });
+
+// Bulk writes (PBI: MCP bulk tools). One call = one transaction: every item
+// lands or none does. `dryRun` validates and reports without writing, so a
+// mass change can be previewed first (CLAUDE.md §7).
+export const BULK_MAX_ITEMS = 50;
+
+export const bulkCreateSbisSchema = z.object({
+  pbiId: z.string().min(1),
+  items: z.array(createSbiSchema.omit({ pbiId: true })).min(1).max(BULK_MAX_ITEMS),
+  dryRun: z.boolean().default(false),
+});
+
+export const bulkCreatePbisSchema = z.object({
+  /** Defaults applied to every item that doesn't set its own. */
+  projectId: z.string().min(1).optional(),
+  sprintId: z.string().min(1).optional(),
+  items: z.array(createPbiSchema).min(1).max(BULK_MAX_ITEMS),
+  dryRun: z.boolean().default(false),
+});
+
+export const bulkUpdateStatusSchema = z.object({
+  items: z
+    .array(z.object({ blockId: z.string().min(1), status: z.string().trim().min(1).max(40) }))
+    .min(1)
+    .max(BULK_MAX_ITEMS),
+  dryRun: z.boolean().default(false),
+});
+
+export const whoamiSchema = z.object({});
+
+/** Read a document body back as markdown. */
+export const GET_DOC_MAX_CHARS = 200_000;
+export const getDocSchema = z
+  .object({
+    blockId: z.string().min(1).optional(),
+    /** Legacy alias, matching the doc write tools. */
+    pageId: z.string().min(1).optional(),
+    maxChars: z.number().int().min(1).max(GET_DOC_MAX_CHARS).default(60_000),
+  })
+  .refine((v) => v.blockId != null || v.pageId != null, {
+    message: 'blockId is required (pageId is accepted as a legacy alias)',
+  });
 
 export const updateSbiSchema = z.object({
   sbiId: z.string().min(1),
@@ -823,6 +893,7 @@ type UploadPayloadInput = {
 
 async function normalizeUploadPayload(
   input: UploadPayloadInput,
+  allowLocalPath: boolean,
 ): Promise<{ filename: string; mime: string; bytes: string }> {
   if (input.dataUrl) {
     const m = DATA_URL_RE.exec(input.dataUrl);
@@ -836,6 +907,12 @@ async function normalizeUploadPayload(
     };
   }
   if (input.path) {
+    if (!allowLocalPath) {
+      throw new ToolError(
+        'INVALID',
+        '`path` is only available to a local stdio server. Over HTTP, send the image as `dataUrl` or `bytes` + `mime`.',
+      );
+    }
     // Node-only — MCP server runs on Node (apps/mcp), not Workers.
     const fs = await import('node:fs/promises');
     const path = await import('node:path');
@@ -871,7 +948,7 @@ export async function uploadImage(
   ctx: ToolContext,
   input: z.infer<typeof uploadImageSchema>,
 ): Promise<unknown> {
-  const payload = await normalizeUploadPayload(input);
+  const payload = await normalizeUploadPayload(input, ctx.allowLocalPath === true);
   return viaCaller(
     ctx.caller.media.upload({
       workspaceId: ctx.workspaceId,
@@ -885,7 +962,7 @@ export async function insertImage(
   input: z.infer<typeof insertImageSchema>,
 ): Promise<unknown> {
   const target = docWriteTarget(input);
-  const payload = await normalizeUploadPayload(input);
+  const payload = await normalizeUploadPayload(input, ctx.allowLocalPath === true);
   const uploaded = (await viaCaller(
     ctx.caller.media.upload({
       workspaceId: ctx.workspaceId,
@@ -1389,7 +1466,13 @@ export async function listPbis(
   if (input.status) {
     filters.push(sql`(props->>'status') = ${input.status}`);
   }
-  const rows = await ctx.db
+  if (input.projectId) {
+    filters.push(sql`(props->>'projectId') = ${input.projectId}`);
+  }
+  if (input.sprintId) {
+    filters.push(sql`(props->>'sprintId') = ${input.sprintId}`);
+  }
+  const query = ctx.db
     .select({
       id: schema.block.id,
       props: schema.block.props,
@@ -1398,6 +1481,7 @@ export async function listPbis(
     .from(schema.block)
     .where(and(...filters))
     .orderBy(asc(schema.block.position));
+  const rows = await (input.limit ? query.limit(input.limit) : query);
   return rows.map((r) => projectPbi(r));
 }
 
@@ -2243,27 +2327,39 @@ export async function searchWorkspace(
   return rows.map((r) => ({ ...refBlock(r), updatedAt: r.updatedAt }));
 }
 
-export async function resolveKey(
-  ctx: ToolContext,
-  input: z.infer<typeof resolveKeySchema>,
-): Promise<unknown> {
-  const KEY_TO_TYPE: Record<string, string> = {
-    PBI: 'pbi',
-    SBI: 'sbi',
-    PRJ: 'project',
-    SP: 'sprint',
-  };
-  const m = /^(PBI|SBI|PRJ|SP)-(\d+)$/i.exec(input.key.trim());
-  if (!m) {
-    throw new ToolError(
-      'INVALID',
-      `Unrecognized key "${input.key}". Expected PBI-n / SBI-n / PRJ-n / SP-n.`,
-    );
-  }
-  const [, rawPrefix, num] = m;
-  const type = rawPrefix ? KEY_TO_TYPE[rawPrefix.toUpperCase()] : undefined;
-  if (!type || !num) throw new ToolError('INVALID', `Unrecognized key "${input.key}".`);
+// ---- human keys (PBI-102, key arguments) -------------------------------------
 
+type KeyedType = 'pbi' | 'sbi' | 'project' | 'sprint';
+
+const KEY_TO_TYPE: Record<string, KeyedType> = {
+  PBI: 'pbi',
+  SBI: 'sbi',
+  PRJ: 'project',
+  SP: 'sprint',
+};
+const HUMAN_KEY_RE = /^(PBI|SBI|PRJ|SP)-(\d+)$/i;
+
+/**
+ * Parse `PBI-42` / `sbi-161` / `PRJ-9` / `SP-3`. Returns null for anything
+ * else — in particular for block ids: a ULID is 26 Crockford-base32 chars with
+ * no hyphen, so the two id systems can never be confused.
+ */
+export function parseHumanKey(
+  value: string,
+): { type: KeyedType; number: string; key: string } | null {
+  const m = HUMAN_KEY_RE.exec(value.trim());
+  if (!m) return null;
+  const [, rawPrefix, num] = m;
+  if (!rawPrefix || !num) return null;
+  const prefix = rawPrefix.toUpperCase();
+  const type = KEY_TO_TYPE[prefix];
+  if (!type) return null;
+  // Normalise away leading zeros so PBI-007 and PBI-7 are the same key.
+  const number = String(Number(num));
+  return { type, number, key: `${prefix}-${number}` };
+}
+
+async function findBlockByKey(ctx: ToolContext, type: KeyedType, number: string) {
   const [row] = await ctx.db
     .select({
       id: schema.block.id,
@@ -2277,12 +2373,27 @@ export async function resolveKey(
         eq(schema.block.workspaceId, ctx.workspaceId),
         eq(schema.block.type, type),
         isNull(schema.block.deletedAt),
-        sql`(${schema.block.props}->>'number') = ${num}`,
+        sql`(${schema.block.props}->>'number') = ${number}`,
       ),
     )
     .limit(1);
-  if (!row) throw new ToolError('NOT_FOUND', `${input.key} not found`);
-  switch (type) {
+  return row;
+}
+
+export async function resolveKey(
+  ctx: ToolContext,
+  input: z.infer<typeof resolveKeySchema>,
+): Promise<unknown> {
+  const parsed = parseHumanKey(input.key);
+  if (!parsed) {
+    throw new ToolError(
+      'INVALID',
+      `Unrecognized key "${input.key}". Expected PBI-n / SBI-n / PRJ-n / SP-n.`,
+    );
+  }
+  const row = await findBlockByKey(ctx, parsed.type, parsed.number);
+  if (!row) throw new ToolError('NOT_FOUND', `${parsed.key} not found`);
+  switch (parsed.type) {
     case 'pbi':
       return projectPbi(row);
     case 'project':
@@ -2291,9 +2402,351 @@ export async function resolveKey(
       return projectSprint(row);
     case 'sbi':
       return projectSbi(row);
-    default:
-      return refBlock(row);
   }
+}
+
+/**
+ * Argument names that carry a block reference, and the block type each one
+ * expects. `any` accepts every keyed type (comments, dependencies, doc bodies
+ * and reminders attach to any block).
+ */
+export const REF_ARG_TYPES: Record<string, KeyedType | 'any'> = {
+  pbiId: 'pbi',
+  sbiId: 'sbi',
+  projectId: 'project',
+  sprintId: 'sprint',
+  blockId: 'any',
+  dependsOnId: 'any',
+};
+
+const TYPE_LABEL: Record<KeyedType, string> = {
+  pbi: 'PBI (PBI-n)',
+  sbi: 'SBI (SBI-n)',
+  project: 'project (PRJ-n)',
+  sprint: 'sprint (SP-n)',
+};
+
+/**
+ * Let callers pass a human key (PBI-42) wherever a tool takes a block id.
+ *
+ * Runs before dispatch for every tool. It rewrites only the known reference
+ * arguments (REF_ARG_TYPES) at the top level, inside `patch`, and inside each
+ * `items[]` entry (and its `patch`) — never arbitrary payload such as markdown
+ * or db cell values. Anything that isn't a human key passes through untouched,
+ * so block ids keep working exactly as before.
+ */
+export async function resolveKeyRefs(
+  ctx: ToolContext,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const cache = new Map<string, string>();
+
+  const resolveObject = async (obj: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    let out: Record<string, unknown> | undefined;
+    for (const [name, expected] of Object.entries(REF_ARG_TYPES)) {
+      const value = obj[name];
+      if (typeof value !== 'string') continue;
+      const parsed = parseHumanKey(value);
+      if (!parsed) continue;
+      if (expected !== 'any' && expected !== parsed.type) {
+        throw new ToolError(
+          'INVALID',
+          `${name} expects a ${TYPE_LABEL[expected]} key or block id, got "${value}".`,
+        );
+      }
+      let id = cache.get(parsed.key);
+      if (!id) {
+        const row = await findBlockByKey(ctx, parsed.type, parsed.number);
+        if (!row) throw new ToolError('NOT_FOUND', `${parsed.key} not found in this workspace`);
+        id = row.id;
+        cache.set(parsed.key, id);
+      }
+      out ??= { ...obj };
+      out[name] = id;
+    }
+    return out ?? obj;
+  };
+
+  const withPatch = async (obj: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const resolved = await resolveObject(obj);
+    const patch = resolved['patch'];
+    if (!isPlainObject(patch)) return resolved;
+    const nextPatch = await resolveObject(patch);
+    return nextPatch === patch ? resolved : { ...resolved, patch: nextPatch };
+  };
+
+  const top = await withPatch(args);
+  const items = top['items'];
+  if (!Array.isArray(items)) return top;
+  const nextItems: unknown[] = [];
+  let changed = false;
+  for (const item of items) {
+    if (!isPlainObject(item)) {
+      nextItems.push(item);
+      continue;
+    }
+    const next = await withPatch(item);
+    if (next !== item) changed = true;
+    nextItems.push(next);
+  }
+  return changed ? { ...top, items: nextItems } : top;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Compact description of the blocks a call refers to — the "what will this
+ * touch" half of a confirmation preview. Unknown / foreign ids are skipped
+ * (the tool itself reports those when it runs).
+ */
+export async function describeTargets(
+  ctx: ToolContext,
+  args: Record<string, unknown>,
+): Promise<unknown[]> {
+  const ids = new Set<string>();
+  const collect = (obj: Record<string, unknown>): void => {
+    for (const name of [...Object.keys(REF_ARG_TYPES), 'pageId']) {
+      const value = obj[name];
+      if (typeof value === 'string' && value.length > 0) ids.add(value);
+    }
+  };
+  collect(args);
+  if (Array.isArray(args['items'])) {
+    for (const item of args['items']) if (isPlainObject(item)) collect(item);
+  }
+  if (ids.size === 0) return [];
+  const rows = await ctx.db
+    .select({ id: schema.block.id, type: schema.block.type, props: schema.block.props })
+    .from(schema.block)
+    .where(
+      and(eq(schema.block.workspaceId, ctx.workspaceId), inArray(schema.block.id, [...ids])),
+    );
+  return rows.map((r) => refBlock(r));
+}
+
+// ---- read a document body ---------------------------------------------------
+
+/**
+ * Markdown rendering of a block's document body (page / project / sprint /
+ * PBI / SBI). Reads the `props.doc` snapshot the sync server persists after
+ * edits, so it can trail a live editing session by a few seconds.
+ */
+export async function getDoc(
+  ctx: ToolContext,
+  input: z.infer<typeof getDocSchema>,
+): Promise<unknown> {
+  const id = docWriteTarget(input);
+  const [row] = await ctx.db
+    .select({
+      id: schema.block.id,
+      type: schema.block.type,
+      workspaceId: schema.block.workspaceId,
+      props: schema.block.props,
+      updatedAt: schema.block.updatedAt,
+    })
+    .from(schema.block)
+    .where(and(eq(schema.block.id, id), isNull(schema.block.deletedAt)))
+    .limit(1);
+  if (!row) throw new ToolError('NOT_FOUND', `Block ${id} not found`);
+  if (row.workspaceId !== ctx.workspaceId) {
+    throw new ToolError('FORBIDDEN', 'Block belongs to a different workspace');
+  }
+  const markdown = docToMarkdown((row.props as { doc?: unknown } | null)?.doc);
+  const truncated = markdown.length > input.maxChars;
+  return {
+    ...refBlock(row),
+    markdown: truncated ? markdown.slice(0, input.maxChars) : markdown,
+    chars: markdown.length,
+    truncated,
+    updatedAt: row.updatedAt,
+  };
+}
+
+// ---- whoami -----------------------------------------------------------------
+
+/**
+ * Who is calling, on which workspace, with what token. The cheap first call
+ * that answers "am I pointed at the right workspace?" before any write.
+ */
+export async function whoami(
+  ctx: ToolContext,
+  _input: z.infer<typeof whoamiSchema>,
+): Promise<unknown> {
+  const [ws] = await ctx.db
+    .select({ id: schema.workspace.id, slug: schema.workspace.slug, name: schema.workspace.name })
+    .from(schema.workspace)
+    .where(eq(schema.workspace.id, ctx.workspaceId))
+    .limit(1);
+  const [actor] = await ctx.db
+    .select({ id: schema.user.id, name: schema.user.name })
+    .from(schema.user)
+    .where(eq(schema.user.id, ctx.userId))
+    .limit(1);
+  const s = ctx.session;
+  return {
+    workspace: ws ?? { id: ctx.workspaceId },
+    user: actor ?? { id: ctx.userId },
+    ...(s
+      ? {
+          token: {
+            label: s.tokenLabel,
+            suffix: s.tokenSuffix,
+            scopes: s.scopes,
+            expiresAt: s.expiresAt ? s.expiresAt.toISOString() : null,
+            ...(s.expiresAt
+              ? {
+                  expiresInDays: Math.max(
+                    0,
+                    Math.floor((s.expiresAt.getTime() - Date.now()) / 86_400_000),
+                  ),
+                }
+              : {}),
+          },
+          transport: s.transport,
+          profile: s.profile,
+          confirmDestructive: s.confirmDestructive,
+        }
+      : {}),
+  };
+}
+
+// ---- bulk writes ------------------------------------------------------------
+
+/**
+ * Run `fn` inside one database transaction, handing it a ToolContext bound to
+ * that transaction so the ordinary single-item handlers can be reused.
+ */
+async function inTransaction<T>(
+  ctx: ToolContext,
+  fn: (txCtx: ToolContext) => Promise<T>,
+): Promise<T> {
+  return ctx.db.transaction(async (tx) =>
+    // The handlers only use the query-builder surface a transaction shares
+    // with the pool-backed database; the transaction type just isn't nominally
+    // a `Database`.
+    fn({ ...ctx, db: tx as unknown as Database }),
+  );
+}
+
+async function assertTypedBlock(ctx: ToolContext, id: string, type: KeyedType): Promise<void> {
+  const [row] = await ctx.db
+    .select({ workspaceId: schema.block.workspaceId })
+    .from(schema.block)
+    .where(and(eq(schema.block.id, id), eq(schema.block.type, type), isNull(schema.block.deletedAt)))
+    .limit(1);
+  if (!row) throw new ToolError('NOT_FOUND', `${type} ${id} not found`);
+  if (row.workspaceId !== ctx.workspaceId) {
+    throw new ToolError('FORBIDDEN', `${type} belongs to a different workspace`);
+  }
+}
+
+export async function bulkCreateSbis(
+  ctx: ToolContext,
+  input: z.infer<typeof bulkCreateSbisSchema>,
+): Promise<unknown> {
+  await assertTypedBlock(ctx, input.pbiId, 'pbi');
+  if (input.dryRun) {
+    return { dryRun: true, wouldCreate: input.items.length, pbiId: input.pbiId, items: input.items };
+  }
+  const created = await inTransaction(ctx, async (tx) => {
+    const out: unknown[] = [];
+    for (const item of input.items) {
+      out.push(await createSbi(tx, { ...item, pbiId: input.pbiId }));
+    }
+    return out;
+  });
+  return { dryRun: false, created: created.length, items: created };
+}
+
+export async function bulkCreatePbis(
+  ctx: ToolContext,
+  input: z.infer<typeof bulkCreatePbisSchema>,
+): Promise<unknown> {
+  const items = input.items.map((item) => ({
+    ...item,
+    ...(item.projectId ?? input.projectId ? { projectId: item.projectId ?? input.projectId } : {}),
+    ...(item.sprintId ?? input.sprintId ? { sprintId: item.sprintId ?? input.sprintId } : {}),
+  }));
+  // A single PBI create trusts its links; a batch is where a wrong id would be
+  // copied fifty times, so check each distinct parent once up front.
+  for (const projectId of new Set(items.flatMap((i) => (i.projectId ? [i.projectId] : [])))) {
+    await assertTypedBlock(ctx, projectId, 'project');
+  }
+  for (const sprintId of new Set(items.flatMap((i) => (i.sprintId ? [i.sprintId] : [])))) {
+    await assertTypedBlock(ctx, sprintId, 'sprint');
+  }
+  if (input.dryRun) {
+    return { dryRun: true, wouldCreate: items.length, items };
+  }
+  const created = await inTransaction(ctx, async (tx) => {
+    const out: unknown[] = [];
+    for (const item of items) out.push(await createPbi(tx, item));
+    return out;
+  });
+  return { dryRun: false, created: created.length, items: created };
+}
+
+export async function bulkUpdateStatus(
+  ctx: ToolContext,
+  input: z.infer<typeof bulkUpdateStatusSchema>,
+): Promise<unknown> {
+  const ids = [...new Set(input.items.map((i) => i.blockId))];
+  if (ids.length !== input.items.length) {
+    throw new ToolError('INVALID', 'Each block may appear only once per bulk status update.');
+  }
+  const rows = await ctx.db
+    .select({ id: schema.block.id, type: schema.block.type, props: schema.block.props })
+    .from(schema.block)
+    .where(
+      and(
+        eq(schema.block.workspaceId, ctx.workspaceId),
+        inArray(schema.block.id, ids),
+        isNull(schema.block.deletedAt),
+      ),
+    );
+  const byId = new Map(rows.map((r) => [r.id, r]));
+
+  // Validate everything before the first write so a bad item fails the call
+  // without opening a transaction.
+  const plan = input.items.map((item) => {
+    const row = byId.get(item.blockId);
+    if (!row) throw new ToolError('NOT_FOUND', `Block ${item.blockId} not found in this workspace`);
+    const ref = refBlock(row);
+    if (row.type === 'pbi') {
+      const status = pbiStatusSchema.safeParse(item.status);
+      if (!status.success) {
+        throw new ToolError('INVALID', `"${item.status}" is not a PBI status (${ref.key ?? row.id}).`);
+      }
+      return { kind: 'pbi' as const, id: row.id, ref, to: status.data };
+    }
+    if (row.type === 'sbi') {
+      const status = sbiStatusSchema.safeParse(item.status);
+      if (!status.success) {
+        throw new ToolError('INVALID', `"${item.status}" is not an SBI status (${ref.key ?? row.id}).`);
+      }
+      return { kind: 'sbi' as const, id: row.id, ref, to: status.data };
+    }
+    throw new ToolError('INVALID', `Bulk status update only takes PBIs and SBIs; got a ${row.type}.`);
+  });
+
+  const summary = plan.map((p) => ({
+    id: p.id,
+    ...(p.ref.key ? { key: p.ref.key } : {}),
+    title: p.ref.title,
+    from: p.ref.status ?? null,
+    to: p.to,
+  }));
+  if (input.dryRun) return { dryRun: true, wouldUpdate: summary.length, items: summary };
+
+  await inTransaction(ctx, async (tx) => {
+    for (const p of plan) {
+      if (p.kind === 'pbi') await updatePbiStatus(tx, { pbiId: p.id, status: p.to });
+      else await updateSbi(tx, { sbiId: p.id, patch: { status: p.to } });
+    }
+  });
+  return { dryRun: false, updated: summary.length, items: summary };
 }
 
 // ---- audit handler (PBI-103) ------------------------------------------------

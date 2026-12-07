@@ -89,7 +89,22 @@ import {
   updatePbiSchema,
   updatePbiStatusSchema,
   updateSbiSchema,
+  BULK_MAX_ITEMS,
+  bulkCreatePbis,
+  bulkCreatePbisSchema,
+  bulkCreateSbis,
+  bulkCreateSbisSchema,
+  bulkUpdateStatus,
+  bulkUpdateStatusSchema,
+  getDoc,
+  getDocSchema,
+  parseHumanKey,
+  resolveKeyRefs,
+  uploadImage,
+  whoami,
+  type ToolContext,
 } from './tools.js';
+import { fakeCaller, fakeDb } from './test-helpers.js';
 
 describe('tool input schemas', () => {
   it('listPbis accepts an optional status', () => {
@@ -629,5 +644,328 @@ describe('cc session schemas (PBI-129)', () => {
     expect(() => getCcForPbiSchema.parse({})).toThrow();
     expect(getCcForPbiSchema.parse({ pbiId: 'p1' })).toEqual({ pbiId: 'p1' });
     expect(listCcSessionsSchema.parse({})).toEqual({});
+  });
+});
+
+// ---- human keys as arguments, whoami, bulk writes, HTTP hardening ------------
+
+function ctxWith(queue: unknown[][] = [], extra: Partial<ToolContext> = {}) {
+  const { db, calls } = fakeDb(queue);
+  const ctx: ToolContext = {
+    db,
+    workspaceId: 'ws_1',
+    userId: 'user_1',
+    caller: fakeCaller(),
+    ...extra,
+  };
+  return { ctx, calls };
+}
+
+const ULID_A = '01KT5SJDMR0C6F8H3WWSKSJR09';
+const ULID_B = '01KT5SJDMR0C6F8H3WWSKSJR10';
+
+describe('parseHumanKey', () => {
+  it('recognises the four key families, case-insensitively, and normalises them', () => {
+    expect(parseHumanKey('PBI-42')).toEqual({ type: 'pbi', number: '42', key: 'PBI-42' });
+    expect(parseHumanKey(' sbi-161 ')).toEqual({ type: 'sbi', number: '161', key: 'SBI-161' });
+    expect(parseHumanKey('prj-007')).toEqual({ type: 'project', number: '7', key: 'PRJ-7' });
+    expect(parseHumanKey('SP-3')).toEqual({ type: 'sprint', number: '3', key: 'SP-3' });
+  });
+
+  it('never mistakes a block id or free text for a key', () => {
+    expect(parseHumanKey(ULID_A)).toBeNull();
+    expect(parseHumanKey('PBI-')).toBeNull();
+    expect(parseHumanKey('PBI-4a')).toBeNull();
+    expect(parseHumanKey('see PBI-42')).toBeNull();
+    expect(parseHumanKey('PAGE-1')).toBeNull();
+  });
+});
+
+describe('resolveKeyRefs', () => {
+  it('passes block ids through without a query and returns the same object', async () => {
+    const { ctx, calls } = ctxWith();
+    const args = { pbiId: ULID_A, patch: { sprintId: ULID_B } };
+    expect(await resolveKeyRefs(ctx, args)).toBe(args);
+    expect(calls).toEqual([]);
+  });
+
+  it('resolves a key at the top level without mutating the input', async () => {
+    const { ctx } = ctxWith([[{ id: ULID_A, type: 'pbi', props: { number: 42 } }]]);
+    const args = { pbiId: 'PBI-42', status: 'done' };
+    expect(await resolveKeyRefs(ctx, args)).toEqual({ pbiId: ULID_A, status: 'done' });
+    expect(args.pbiId).toBe('PBI-42');
+  });
+
+  it('resolves keys inside patch and inside items[]', async () => {
+    const { ctx } = ctxWith([
+      [{ id: ULID_A, type: 'project', props: { number: 9 } }],
+      [{ id: ULID_B, type: 'sbi', props: { number: 5 } }],
+    ]);
+    const out = await resolveKeyRefs(ctx, {
+      patch: { projectId: 'PRJ-9', title: 'x' },
+      items: [{ blockId: 'SBI-5', status: 'done' }, 'not-an-object'],
+    });
+    expect(out).toEqual({
+      patch: { projectId: ULID_A, title: 'x' },
+      items: [{ blockId: ULID_B, status: 'done' }, 'not-an-object'],
+    });
+  });
+
+  it('looks each distinct key up once', async () => {
+    const { ctx, calls } = ctxWith([[{ id: ULID_A, type: 'pbi', props: { number: 1 } }]]);
+    const out = await resolveKeyRefs(ctx, { blockId: 'PBI-1', dependsOnId: 'pbi-01' });
+    expect(out).toEqual({ blockId: ULID_A, dependsOnId: ULID_A });
+    expect(calls.filter((c) => c === 'select')).toHaveLength(1);
+  });
+
+  it('leaves non-reference arguments alone even when they look like keys', async () => {
+    const { ctx, calls } = ctxWith();
+    const args = { key: 'PBI-42', markdown: 'PBI-42', title: 'SBI-1', pageId: 'PBI-42' };
+    expect(await resolveKeyRefs(ctx, args)).toBe(args);
+    expect(calls).toEqual([]);
+  });
+
+  it('rejects a key of the wrong type and reports a missing one', async () => {
+    const { ctx } = ctxWith();
+    await expect(resolveKeyRefs(ctx, { pbiId: 'SBI-3' })).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(resolveKeyRefs(ctx, { sprintId: 'PRJ-1' })).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(resolveKeyRefs(ctx, { pbiId: 'PBI-999' })).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+  });
+});
+
+describe('list filters & bulk schemas', () => {
+  it('listPbis accepts project / sprint / limit filters', () => {
+    const parsed = listPbisSchema.parse({ projectId: 'p', sprintId: 's', limit: 10 });
+    expect(parsed).toEqual({ projectId: 'p', sprintId: 's', limit: 10 });
+    expect(() => listPbisSchema.parse({ limit: 0 })).toThrow();
+  });
+
+  it('bulk schemas default dryRun to false and cap the batch size', () => {
+    const one = bulkCreateSbisSchema.parse({ pbiId: 'p', items: [{ title: 'a' }] });
+    expect(one.dryRun).toBe(false);
+    expect(() => bulkCreateSbisSchema.parse({ pbiId: 'p', items: [] })).toThrow();
+    const tooMany = Array.from({ length: BULK_MAX_ITEMS + 1 }, (_, i) => ({ title: `t${i}` }));
+    expect(() => bulkCreateSbisSchema.parse({ pbiId: 'p', items: tooMany })).toThrow();
+    expect(() => bulkCreatePbisSchema.parse({ items: tooMany })).toThrow();
+    expect(() => bulkCreatePbisSchema.parse({ items: [{ title: '' }] })).toThrow();
+    expect(() => bulkUpdateStatusSchema.parse({ items: [{ blockId: 'b' }] })).toThrow();
+  });
+});
+
+describe('bulk handlers', () => {
+  it('bulkCreateSbis dry run validates the parent and writes nothing', async () => {
+    const { ctx, calls } = ctxWith([[{ workspaceId: 'ws_1' }]]);
+    const out = await bulkCreateSbis(ctx, {
+      pbiId: ULID_A,
+      items: [{ title: 'a' }, { title: 'b', estimateHours: 2 }],
+      dryRun: true,
+    });
+    expect(out).toMatchObject({ dryRun: true, wouldCreate: 2 });
+    expect(calls).not.toContain('insert');
+    expect(calls).not.toContain('transaction');
+  });
+
+  it('bulkCreateSbis refuses a parent in another workspace', async () => {
+    const { ctx } = ctxWith([[{ workspaceId: 'ws_other' }]]);
+    await expect(
+      bulkCreateSbis(ctx, { pbiId: ULID_A, items: [{ title: 'a' }], dryRun: false }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('bulkCreatePbis applies the top-level defaults and checks each parent once', async () => {
+    const { ctx, calls } = ctxWith([[{ workspaceId: 'ws_1' }], [{ workspaceId: 'ws_1' }]]);
+    const out = (await bulkCreatePbis(ctx, {
+      projectId: ULID_A,
+      items: [
+        { title: 'a', status: 'backlog' },
+        { title: 'b', status: 'ready', projectId: ULID_B },
+      ],
+      dryRun: true,
+    })) as { items: Array<{ projectId?: string }> };
+    expect(out.items.map((i) => i.projectId)).toEqual([ULID_A, ULID_B]);
+    expect(calls.filter((c) => c === 'select')).toHaveLength(2);
+  });
+
+  it('bulkUpdateStatus plans from → to per block type and writes nothing on a dry run', async () => {
+    const { ctx, calls } = ctxWith([
+      [
+        { id: ULID_A, type: 'pbi', props: { number: 1, title: 'P', status: 'backlog' } },
+        { id: ULID_B, type: 'sbi', props: { number: 2, title: 'S', status: 'todo' } },
+      ],
+    ]);
+    const out = await bulkUpdateStatus(ctx, {
+      items: [
+        { blockId: ULID_A, status: 'done' },
+        { blockId: ULID_B, status: 'archived' },
+      ],
+      dryRun: true,
+    });
+    expect(out).toEqual({
+      dryRun: true,
+      wouldUpdate: 2,
+      items: [
+        { id: ULID_A, key: 'PBI-1', title: 'P', from: 'backlog', to: 'done' },
+        { id: ULID_B, key: 'SBI-2', title: 'S', from: 'todo', to: 'archived' },
+      ],
+    });
+    expect(calls).not.toContain('update');
+  });
+
+  it('bulkUpdateStatus rejects a status that is wrong for the block type, before any write', async () => {
+    const rows = [{ id: ULID_A, type: 'pbi', props: { number: 1, title: 'P', status: 'backlog' } }];
+    const { ctx, calls } = ctxWith([rows]);
+    await expect(
+      bulkUpdateStatus(ctx, { items: [{ blockId: ULID_A, status: 'archived' }], dryRun: false }),
+    ).rejects.toMatchObject({ code: 'INVALID' });
+    expect(calls).not.toContain('transaction');
+  });
+
+  it('bulkUpdateStatus rejects duplicates, unknown blocks and non-PBI/SBI blocks', async () => {
+    await expect(
+      bulkUpdateStatus(ctxWith().ctx, {
+        items: [
+          { blockId: ULID_A, status: 'done' },
+          { blockId: ULID_A, status: 'ready' },
+        ],
+        dryRun: true,
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(
+      bulkUpdateStatus(ctxWith([[]]).ctx, { items: [{ blockId: ULID_A, status: 'done' }], dryRun: true }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(
+      bulkUpdateStatus(ctxWith([[{ id: ULID_A, type: 'page', props: {} }]]).ctx, {
+        items: [{ blockId: ULID_A, status: 'done' }],
+        dryRun: true,
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('bulkUpdateStatus commits inside one transaction', async () => {
+    const pbi = { id: ULID_A, type: 'pbi', props: { number: 1, title: 'P', status: 'backlog' } };
+    const { ctx, calls } = ctxWith([
+      [pbi],
+      // updatePbiStatus: existing row, then the updated row.
+      [{ workspaceId: 'ws_1', props: pbi.props }],
+      [{ id: ULID_A, props: { ...pbi.props, status: 'done' }, updatedAt: new Date() }],
+    ]);
+    const out = await bulkUpdateStatus(ctx, {
+      items: [{ blockId: ULID_A, status: 'done' }],
+      dryRun: false,
+    });
+    expect(out).toMatchObject({ dryRun: false, updated: 1 });
+    expect(calls).toContain('transaction');
+    expect(calls).toContain('update');
+  });
+});
+
+describe('image tools: local path guard', () => {
+  it('refuses `path` unless the context explicitly allows local files', async () => {
+    await expect(uploadImage(ctxWith().ctx, { path: '/etc/hostname' })).rejects.toMatchObject({
+      code: 'INVALID',
+    });
+    await expect(
+      uploadImage(ctxWith([], { allowLocalPath: false }).ctx, { path: '/etc/hostname' }),
+    ).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('still reads a local file for a stdio context', async () => {
+    const { ctx } = ctxWith([], { allowLocalPath: true });
+    await expect(uploadImage(ctx, { path: '/definitely/not/here.png' })).rejects.toThrow(
+      /cannot read path/,
+    );
+  });
+});
+
+describe('whoami', () => {
+  it('reports workspace, actor and token details without the token itself', async () => {
+    const expiresAt = new Date(Date.now() + 10 * 86_400_000 + 60_000);
+    const { ctx } = ctxWith(
+      [[{ id: 'ws_1', slug: 'acme', name: 'Acme' }], [{ id: 'user_1', name: 'Kei' }]],
+      {
+        session: {
+          tokenId: 'tok_1',
+          tokenLabel: 'muse',
+          tokenSuffix: 'abcd2345',
+          scopes: ['read'],
+          expiresAt,
+          transport: 'http',
+          profile: ['pm'],
+          confirmDestructive: true,
+        },
+      },
+    );
+    const out = await whoami(ctx, {});
+    expect(out).toEqual({
+      workspace: { id: 'ws_1', slug: 'acme', name: 'Acme' },
+      user: { id: 'user_1', name: 'Kei' },
+      token: {
+        label: 'muse',
+        suffix: 'abcd2345',
+        scopes: ['read'],
+        expiresAt: expiresAt.toISOString(),
+        expiresInDays: 10,
+      },
+      transport: 'http',
+      profile: ['pm'],
+      confirmDestructive: true,
+    });
+  });
+});
+
+describe('getDoc', () => {
+  const body = {
+    type: 'doc',
+    content: [{ type: 'paragraph', content: [{ type: 'text', text: 'hello world' }] }],
+  };
+
+  it('requires a target and caps maxChars', () => {
+    expect(() => getDocSchema.parse({})).toThrow();
+    expect(getDocSchema.parse({ pageId: 'p' }).maxChars).toBe(60_000);
+    expect(() => getDocSchema.parse({ blockId: 'b', maxChars: 200_001 })).toThrow();
+  });
+
+  it('returns the body as markdown with the block reference', async () => {
+    const updatedAt = new Date();
+    const { ctx } = ctxWith([
+      [{ id: ULID_A, type: 'pbi', workspaceId: 'ws_1', props: { number: 4, title: 'T', status: 'ready', doc: body }, updatedAt }],
+    ]);
+    expect(await getDoc(ctx, { blockId: ULID_A, maxChars: 60_000 })).toEqual({
+      id: ULID_A,
+      type: 'pbi',
+      key: 'PBI-4',
+      title: 'T',
+      status: 'ready',
+      markdown: 'hello world\n',
+      chars: 12,
+      truncated: false,
+      updatedAt,
+    });
+  });
+
+  it('truncates on request, returns an empty body for a block without one', async () => {
+    const row = { id: ULID_A, type: 'page', workspaceId: 'ws_1', props: { title: 'P', doc: body }, updatedAt: new Date() };
+    const cut = (await getDoc(ctxWith([[row]]).ctx, { blockId: ULID_A, maxChars: 5 })) as {
+      markdown: string;
+      truncated: boolean;
+    };
+    expect(cut).toMatchObject({ markdown: 'hello', truncated: true, chars: 12 });
+    const empty = await getDoc(
+      ctxWith([[{ ...row, props: { title: 'P' } }]]).ctx,
+      { pageId: ULID_A, maxChars: 60_000 },
+    );
+    expect(empty).toMatchObject({ markdown: '', truncated: false });
+  });
+
+  it('never reads across workspaces', async () => {
+    const foreign = { id: ULID_A, type: 'page', workspaceId: 'ws_other', props: { doc: body }, updatedAt: new Date() };
+    await expect(
+      getDoc(ctxWith([[foreign]]).ctx, { blockId: ULID_A, maxChars: 60_000 }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      getDoc(ctxWith([[]]).ctx, { blockId: ULID_A, maxChars: 60_000 }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 });
