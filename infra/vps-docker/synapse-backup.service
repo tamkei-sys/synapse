@@ -1,0 +1,12 @@
+# Installed by install-backup-timer.sh as /etc/systemd/system/synapse-backup.service
+[Unit]
+Description=SYNAPSE database backup (pg_dump to /opt/synapse/backups)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/synapse/app/infra/vps-docker/backup.sh
+# Keep the dump from competing with the app for CPU and disk.
+Nice=10
+IOSchedulingClass=idle

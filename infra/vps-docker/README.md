@@ -228,7 +228,73 @@ docker compose -p synapse --profile mcp-http stop mcp
 - ヘルスチェック: `curl http://127.0.0.1:<port>/healthz`
 - Docker が公開するポートは ufw を通らない。外側の関門は VPS パネルのパケットフィルター。
 - GitHub webhook / OAuth / Anthropic API は未設定（`compose.yml` の `api` に env を足せば有効化される）
-- バックアップは未整備（ADR-0014 Consequences）。
+- バックアップは [バックアップと復元](#バックアップと復元) を参照。
+
+## バックアップと復元
+
+守る対象は DB だけでよい。ページ本文・Yjs の状態・画像（インライン保存）はすべて
+Postgres に入っている。検索索引は DB から作り直せ、シークレットは新ホストで再生成する
+（ログインし直しになるだけ）ので、どちらもバックアップしない。
+
+### 毎日の自動バックアップ（ホスト上）
+
+```bash
+bash /opt/synapse/app/infra/vps-docker/install-backup-timer.sh
+```
+
+systemd タイマー `synapse-backup.timer` が毎日 03:30 頃（ホストのローカル時刻）に
+[backup.sh](backup.sh) を走らせ、`/opt/synapse/backups/synapse_prod-<日時>.dump`
+（`pg_dump` の custom 形式、700/600）を作る。新しい順に 14 世代を残し、古いものは消す
+（`SYNAPSE_BACKUP_KEEP` で変更可）。中身を読めないダンプは保存されない。
+
+- 今すぐ取る: `systemctl start synapse-backup.service`
+- 結果を見る: `journalctl -u synapse-backup.service -n 5 -o cat`
+- 次回の予定: `systemctl list-timers synapse-backup.timer`
+
+### 復元できることを確かめる
+
+```bash
+bash /opt/synapse/app/infra/vps-docker/restore-check.sh
+```
+
+最新のダンプを使い捨ての Postgres コンテナ（ネットワーク無し・tmpfs）へ復元し、
+テーブルごとの件数を稼働中の DB と並べて表示する。稼働中の DB は読むだけ。
+
+### 実際に復元する
+
+稼働中の DB を**上書きする**操作。`api` / `sync` を止めてから流し込み、索引を作り直す:
+
+```bash
+cd /opt/synapse/app/infra/vps-docker
+C="docker compose --env-file /opt/synapse/env/compose.env -f compose.yml -f compose.https.yml"
+$C stop api sync
+docker exec -i synapse-postgres-1 pg_restore -U synapse -d synapse_prod --clean --if-exists --no-owner --no-privileges --exit-on-error < /opt/synapse/backups/<ファイル名>.dump
+$C up -d
+$C exec -T api node scripts/reindex-search.mjs < /dev/null
+```
+
+### ホスト外に控えを取る（手元の機械で）
+
+ホスト上のダンプだけでは、ホストごと失ったときに戻せない。手元の機械から:
+
+```bash
+bash infra/vps-docker/pull-backup.sh <ssh-host>
+```
+
+[pull-backup.sh](pull-backup.sh) がホストの最新のダンプを `~/synapse-backups/`（700/600）へ
+コピーし、SHA-256 がホスト側と一致したときだけ残す。新しい順に 14 世代を残す
+（`SYNAPSE_PULL_KEEP` で変更可、保存先は第 2 引数で変更可）。ホスト側は読むだけ。
+
+ダンプには全ワークスペースの内容とパスワードのハッシュが入っている。保存先は
+暗号化されたディスクに置き、同期・共有フォルダの中には置かない。
+
+戻すときは、ダンプをホストの `/opt/synapse/backups/` へ送ってから「実際に復元する」の
+手順で流し込む。
+
+### 限界
+
+- ホスト外の控えは手動。`pull-backup.sh` を走らせた時点のものしか手元に無い。
+- バックアップの失敗を知らせる通知は無い。`systemctl list-units --failed` か journal で確認する。
 
 ## 撤収手順（すべて `synapse` 名前空間に閉じている）
 

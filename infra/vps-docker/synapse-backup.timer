@@ -1,0 +1,13 @@
+# Installed by install-backup-timer.sh as /etc/systemd/system/synapse-backup.timer
+[Unit]
+Description=Daily SYNAPSE database backup
+
+[Timer]
+# Host local time (the VPS runs Asia/Tokyo). Persistent: a run missed while the
+# host was down happens at the next boot.
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
