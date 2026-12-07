@@ -40,3 +40,4 @@ Never edit an Accepted ADR in place to change the decision — write a new ADR t
 | # | Title | Status |
 |---|---|---|
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [0015](0015-mcp-streamable-http.md) | MCP over Streamable HTTP | Proposed |
