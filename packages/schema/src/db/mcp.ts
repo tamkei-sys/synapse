@@ -19,8 +19,28 @@ import { index, jsonb, pgTable, text, timestamp, uniqueIndex } from 'drizzle-orm
 import { user } from './auth.js';
 import { workspace } from './workspace.js';
 
-/** トークンに付与可能なスコープ enum。 */
-export const TOKEN_SCOPES = ['read', 'write_pbi', 'write_comment', 'admin'] as const;
+/**
+ * トークンに付与可能なスコープ enum。
+ *
+ * MCP サーバー（apps/mcp/src/server.ts の `requiredScopes`）が判定する語彙と
+ * 一致させること。`write`（旧式の全書き込み）は互換のため MCP 側で受理するが、
+ * 新規発行はさせないのでここには含めない。DB 列は `text[]` なので、語彙を
+ * 増やしてもマイグレーションは不要。
+ */
+export const TOKEN_SCOPES = [
+  'read',
+  'write_pbi',
+  'write_comment',
+  'write_page',
+  'write_favorite',
+  'write_db',
+  'write_chat',
+  'write_inbox',
+  'write_member',
+  'write_ai',
+  'write_cc',
+  'admin',
+] as const;
 export type TokenScope = (typeof TOKEN_SCOPES)[number];
 
 export const apiToken = pgTable(

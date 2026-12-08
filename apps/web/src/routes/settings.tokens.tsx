@@ -47,12 +47,47 @@ function TokensRoute() {
 
 type CreatedToken = Awaited<ReturnType<typeof trpc.apiToken.create.mutate>>;
 
-type Scope = 'read' | 'write_pbi' | 'write_comment' | 'admin';
+type Scope =
+  | 'read'
+  | 'write_pbi'
+  | 'write_comment'
+  | 'write_page'
+  | 'write_favorite'
+  | 'write_db'
+  | 'write_chat'
+  | 'write_inbox'
+  | 'write_member'
+  | 'write_ai'
+  | 'write_cc'
+  | 'admin';
+// MCP サーバーが判定する scope と 1 対 1（packages/schema の TOKEN_SCOPES）。
 const SCOPE_OPTIONS: Array<{ value: Scope; label: string; help: string }> = [
-  { value: 'read', label: '読み取り', help: 'PBI / SBI / コメントの参照のみ' },
-  { value: 'write_pbi', label: 'PBI 書き込み', help: 'PBI 作成・更新・ステータス変更' },
-  { value: 'write_comment', label: 'コメント書き込み', help: 'コメント投稿 / 削除 / リアクション' },
-  { value: 'admin', label: '管理者', help: '全権限。トークン発行や監査ログの参照を含む' },
+  { value: 'read', label: '読み取り', help: 'すべての参照（PBI / ページ / DB / チャットなど）' },
+  {
+    value: 'write_pbi',
+    label: 'PBI 書き込み',
+    help: 'プロジェクト・スプリント・PBI・SBI の作成と更新、依存関係、GitHub Issue 連携',
+  },
+  { value: 'write_comment', label: 'コメント書き込み', help: 'コメント投稿 / 解決 / 削除 / リアクション' },
+  {
+    value: 'write_page',
+    label: 'ページ書き込み',
+    help: 'ページの作成・移動・ゴミ箱、本文の追記と置換、画像の挿入',
+  },
+  { value: 'write_favorite', label: 'お気に入り', help: 'ページのお気に入り登録と解除' },
+  { value: 'write_db', label: 'データベース書き込み', help: 'DB の作成、列と行の追加・更新・削除' },
+  { value: 'write_chat', label: 'チャット書き込み', help: 'チャンネル作成、メッセージ送信・削除' },
+  { value: 'write_inbox', label: '通知・リマインダー', help: '通知の既読化、リマインダーの作成・削除' },
+  { value: 'write_member', label: 'メンバー管理', help: '招待、ロール変更、メンバー削除' },
+  { value: 'write_ai', label: 'AI 実行', help: 'AI 要約・生成（利用料が発生することがあります）' },
+  { value: 'write_cc', label: 'Claude Code 起動', help: 'PBI からのヘッドレス実行（予算を消費します）' },
+  { value: 'admin', label: '管理者', help: '全権限。上のすべてを含む' },
+];
+
+const TTL_OPTIONS: Array<{ days: number; label: string }> = [
+  { days: 30, label: '30 日' },
+  { days: 90, label: '90 日' },
+  { days: 365, label: '1 年' },
 ];
 
 function TokensPanel({
@@ -70,11 +105,12 @@ function TokensPanel({
 
   const [label, setLabel] = useState('');
   const [scopes, setScopes] = useState<Scope[]>(['read']);
+  const [ttlDays, setTtlDays] = useState(30);
   const [justCreated, setJustCreated] = useState<CreatedToken | null>(null);
 
   const createMut = useMutation({
     mutationFn: (lbl: string) =>
-      trpc.apiToken.create.mutate({ workspaceId, label: lbl, ttlDays: 30, scopes }),
+      trpc.apiToken.create.mutate({ workspaceId, label: lbl, ttlDays, scopes }),
     onSuccess: async (row) => {
       setJustCreated(row);
       setLabel('');
@@ -84,6 +120,15 @@ function TokensPanel({
   });
   const toggleScope = (s: Scope) =>
     setScopes((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
+
+  // 再発行: 同じラベルと scope で新しいトークンを作り、古いほうを同時に無効化する。
+  const rotateMut = useMutation({
+    mutationFn: (tokenId: string) => trpc.apiToken.rotate.mutate({ tokenId, ttlDays }),
+    onSuccess: async (row) => {
+      setJustCreated(row);
+      await queryClient.invalidateQueries({ queryKey: ['apiToken', 'list', workspaceId] });
+    },
+  });
 
   const revokeMut = useMutation({
     mutationFn: (tokenId: string) => trpc.apiToken.revoke.mutate({ tokenId }),
@@ -96,7 +141,8 @@ function TokensPanel({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">API トークン · {workspaceName}</h1>
           <p className="text-sm text-zinc-500 dark:text-zinc-400">
-            SYNAPSE MCP サーバーから Claude Code が PBI を読み書きする際に使うトークンです。
+            SYNAPSE MCP サーバーに接続するエージェント（Claude Code など）が使うトークンです。
+            クライアントごとに分け、必要な権限と期限だけを付けてください。
           </p>
         </div>
         <Link to="/" className="text-sm text-zinc-500 hover:underline">
@@ -133,6 +179,24 @@ function TokensPanel({
             {createMut.isPending ? '作成中…' : 'トークンを作成'}
           </button>
         </div>
+        <label className="flex items-center gap-2 text-sm">
+          <span className="font-medium">有効期限</span>
+          <select
+            value={ttlDays}
+            onChange={(e) => setTtlDays(Number(e.target.value))}
+            data-testid="new-token-ttl"
+            className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+          >
+            {TTL_OPTIONS.map((opt) => (
+              <option key={opt.days} value={opt.days}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <span className="text-xs text-zinc-500 dark:text-zinc-400">
+            再発行するトークンにもこの期限を使います。
+          </span>
+        </label>
         <fieldset className="space-y-1 text-sm">
           <legend className="text-xs font-medium uppercase tracking-wide text-zinc-500">
             権限スコープ
@@ -193,9 +257,9 @@ function TokensPanel({
               <li
                 key={t.id}
                 data-testid={`token-row-${t.id}`}
-                className="flex items-center justify-between px-4 py-3"
+                className="flex items-center justify-between gap-3 px-4 py-3"
               >
-                <div>
+                <div className="min-w-0">
                   <p className="text-sm font-medium">{t.label}</p>
                   <p className="font-mono text-xs text-zinc-500">…{t.suffix}</p>
                   {t.scopes && t.scopes.length > 0 ? (
@@ -220,21 +284,37 @@ function TokensPanel({
                       : ''}
                   </p>
                 </div>
-                <div>
+                <div className="shrink-0">
                   {isRevoked ? (
                     <span className="text-xs uppercase text-zinc-400">無効化済み</span>
                   ) : isExpired ? (
                     <span className="text-xs uppercase text-zinc-400">失効済み</span>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => revokeMut.mutate(t.id)}
-                      disabled={revokeMut.isPending}
-                      data-testid={`revoke-token-${t.id}`}
-                      className="rounded-md border border-zinc-300 px-3 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                    >
-                      無効化
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const ok = window.confirm(
+                            `「${t.label}」を再発行します。今のトークン（…${t.suffix}）はすぐに使えなくなり、新しいトークンをクライアントに設定し直す必要があります。`,
+                          );
+                          if (ok) rotateMut.mutate(t.id);
+                        }}
+                        disabled={rotateMut.isPending || revokeMut.isPending}
+                        data-testid={`rotate-token-${t.id}`}
+                        className="whitespace-nowrap rounded-md border border-zinc-300 px-3 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                      >
+                        再発行
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => revokeMut.mutate(t.id)}
+                        disabled={revokeMut.isPending || rotateMut.isPending}
+                        data-testid={`revoke-token-${t.id}`}
+                        className="whitespace-nowrap rounded-md border border-zinc-300 px-3 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                      >
+                        無効化
+                      </button>
+                    </div>
                   )}
                 </div>
               </li>

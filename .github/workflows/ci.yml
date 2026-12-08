@@ -39,7 +39,11 @@ jobs:
         run: pnpm test
 
   e2e:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: that label now resolves to 26.04, for which
+    # the pinned Playwright (1.60) has no browser build — `playwright install
+    # --with-deps chromium` exits 1 before any spec runs. Move this forward
+    # together with a Playwright upgrade that supports the newer image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: lint-and-test
     if: github.event_name == 'pull_request'
