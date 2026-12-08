@@ -111,6 +111,43 @@ Let's Encrypt 証明書の取得・更新と `web` への中継を行う。
 各サービスの `mem_limit` は上限であって予約ではないが、合計はメモリ 2GB のホストを
 超える。実測のアイドル使用量は合計 200MB 弱。
 
+### 同じドメインに別のサービスをぶら下げる
+
+Caddy は、ホストの `/opt/synapse/caddy-extra/`（`SYNAPSE_CADDY_EXTRA` で変更可）にある `*.caddy` を
+サイトの設定へ読み込む。同居させるサービスは、そこへ `handle` / `handle_path` のルートを 1 ファイル置き、
+自分の compose で外部ネットワーク `synapse-edge` に参加する。SYNAPSE の compose と `Caddyfile` は書き換えない。
+
+- `synapse-edge` は Caddy と同居サービスだけが居るネットワークで、外へは出られない（`internal`）。
+  同居サービスから postgres / typesense / api / sync は見えない。
+- ファイルを置いた・変えたあとは、Caddy に読み込み直させる（無停止）:
+
+  ```bash
+  docker exec synapse-caddy-1 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && docker exec synapse-caddy-1 caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+  ```
+
+- ファイルが 1 つも無ければ、追加ルートは無い（起動時に警告が 1 行出るだけ）。
+- 同じドメインなので、ブラウザから見ると SYNAPSE と同じオリジンになる。ブラウザで開く画面を持つサービスを
+  ぶら下げるときは、保存領域（localStorage）とクッキーが共有される前提で判断する。
+
+現在の本番では LocalColabo Hub が `/hub/` 配下に居る（資材は別リポジトリ。ルートは
+`/opt/synapse/caddy-extra/localcolabo-hub.caddy`、コンテナは `/opt/localcolabo` の compose）。
+
+### 別のホスト名のサイトを同居させる
+
+別のホスト名で開くサイトは、SYNAPSE のサイトの設定の中には置けない。同じ `/opt/synapse/caddy-extra/` に
+`*.site` を置くと、`Caddyfile` のいちばん外側で、独立したサイトとして読み込まれる。
+
+- 中身は、ホスト名ごとのサイトの設定（`example.jp { reverse_proxy サービス名:ポート }` など）。
+  コンテナは、上と同じく自分の compose で `synapse-edge` に参加する。
+- 証明書は Caddy が自動で取る。先に、そのホスト名の DNS をこのホストへ向けておく。
+  向いていないまま読み込ませると、証明書の取得に失敗し続ける。
+- 置いた・変えたあとは、上と同じコマンドで確かめてから読み込み直す。
+- `Caddyfile` はファイル1つをコンテナへ渡しているので、ホスト側で置き換える（別のファイルにすり替わる）と
+  コンテナからは古い中身のままに見える。中身を書き換える形で更新するか、Caddy のコンテナを作り直す。
+
+現在の本番ではミトドケのサイトが `mitodoke.jp` に居る（資材は別リポジトリ。サイトの設定は
+`/opt/synapse/caddy-extra/mitodoke.site`、コンテナは `/opt/mitodoke` の compose）。
+
 ## 別ホストからデータを引っ越す
 
 1. 旧ホストで `pg_dump --format=custom --no-owner --no-privileges` を取り、新ホストの

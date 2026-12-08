@@ -1,7 +1,20 @@
 # HTTPS front door (compose.https.yml). SYNAPSE_DOMAIN comes from compose.env.
 # Caddy redirects http -> https and manages the certificate on its own; the
 # websocket upgrade for /sync is proxied without extra configuration.
+#
+# Co-hosted services can add routes without editing this file: every
+# *.caddy file in /etc/caddy/extra (a host directory, see compose.https.yml)
+# is imported into the site block. A `handle` / `handle_path` block there wins
+# over the catch-all below. No files means no extra routes.
+#
+# A co-hosted service with its own hostname adds whole sites instead: every
+# *.site file in the same directory is imported here, at the top level, as
+# separate site blocks. Caddy gets their certificates on its own once the DNS
+# points at this host. No files means no extra sites.
+import /etc/caddy/extra/*.site
+
 {$SYNAPSE_DOMAIN} {
 	encode zstd gzip
+	import /etc/caddy/extra/*.caddy
 	reverse_proxy web:80
 }

@@ -24,6 +24,9 @@ services:
     volumes:
       # Relative to the directory of the first -f file (infra/vps-docker).
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Optional routes for co-hosted services (see Caddyfile). Docker creates
+      # the directory empty if it is missing.
+      - ${SYNAPSE_CADDY_EXTRA:-/opt/synapse/caddy-extra}:/etc/caddy/extra:ro
       # Certificates and the ACME account live here; losing the volume only
       # costs a re-issue.
       - caddy_data:/data
@@ -31,6 +34,11 @@ services:
     depends_on:
       web:
         condition: service_started
+    networks:
+      - default
+      # Co-hosted services join this network (as an external one) so Caddy can
+      # reach them. They see Caddy only — not postgres, typesense, api or sync.
+      - edge
     mem_limit: 128m
     cpus: 0.5
     logging:
@@ -38,6 +46,13 @@ services:
       options:
         max-size: 10m
         max-file: '3'
+
+networks:
+  edge:
+    name: synapse-edge
+    # No route to the outside: a co-hosted service is reached through Caddy
+    # and cannot open connections to the internet from this network.
+    internal: true
 
 volumes:
   caddy_data:
